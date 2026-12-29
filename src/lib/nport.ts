@@ -116,7 +116,7 @@ export function parseNportXml(xml: string): ParsedNportFiling {
       const derivBlock = block.match(/<derivativeInfo>([\s\S]*?)<\/derivativeInfo>/i)?.[1] || '';
       const putOrCall = getTagValue(derivBlock, 'putOrCall');
       const writtenOrPur = getTagValue(derivBlock, 'writtenOrPur');
-      const expDt = getTagValue(derivBlock, 'expirationDt');
+      const expDt = getTagValue(derivBlock, 'expirationDt') || getTagValue(derivBlock, 'expDt');
       const exercisePrice = parseFinancialNumber(getTagValue(derivBlock, 'exercisePrice'));
       const shareNo = parseFinancialNumber(getTagValue(derivBlock, 'shareNo'));
       const underlyingTicker =

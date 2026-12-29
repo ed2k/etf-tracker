@@ -12,6 +12,8 @@ import {
   parseHoldingsCsv,
 } from './src/lib/csv.ts';
 import { parseNportXml } from './src/lib/nport.ts';
+import writeXlsxFile from 'write-excel-file/node';
+import { buildAllHoldingsSheet, type AllHoldingsRowInput } from './src/lib/xlsx.ts';
 import type { FetchEtfResponse, FetchHistoryResponse, Holding } from './src/types/etf.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -227,11 +229,13 @@ function extractPageTitle(html: string): string | undefined {
 
 function extractAsOfDateFromHtml(html: string): string | null {
   const patterns = [
+    /etf-holdings__as-of[^>]*>([^<]*(?:\d{1,2}\/\d{1,2}\/\d{2,4}|\d{4}-\d{2}-\d{2}|[A-Z][a-z]{2,8}\s+\d{1,2},?\s+\d{4})[^<]*)</i,
+    /holdings[^<]{0,80}as\s+of[:\s]*(\d{1,2}\/\d{1,2}\/\d{2,4}|\d{4}-\d{2}-\d{2}|[A-Z][a-z]{2,8}\s+\d{1,2},?\s+\d{4})/i,
+    /class=["'][^"']*holdings[^"']*as[-_]?of[^"']*["'][^>]*>([^<]*(?:\d{1,2}\/\d{1,2}\/\d{2,4}|\d{4}-\d{2}-\d{2}|[A-Z][a-z]{2,8}\s+\d{1,2},?\s+\d{4})[^<]*)</i,
     /as_of_date[^>]*>([^<]*\d{1,2}\/\d{1,2}\/\d{2,4}[^<]*)</i,
     /as\s+of[:\s]*(\d{1,2}\/\d{1,2}\/\d{2,4})/i,
     /as\s+of[:\s]*(\d{4}-\d{2}-\d{2})/i,
     /as\s+of[:\s]*([A-Z][a-z]{2,8}\s+\d{1,2},?\s+\d{4})/i,
-    /holdings\s+as\s+of[:\s]*(\d{1,2}\/\d{1,2}\/\d{2,4}|\d{4}-\d{2}-\d{2}|[A-Z][a-z]{2,8}\s+\d{1,2},?\s+\d{4})/i,
   ];
   for (const pat of patterns) {
     const match = html.match(pat);
@@ -240,6 +244,16 @@ function extractAsOfDateFromHtml(html: string): string | null {
     }
   }
   return null;
+}
+
+function extractNetAssetsFromHtml(html: string): number | undefined {
+  const m = html.match(
+    /(?:Fund\s+Net\s+Assets|Total\s+Net\s+Assets|Net\s+Assets)\s*<\/t[dh]>\s*<t[dh][^>]*>([\s\S]{0,80}?)<\/t[dh]>/i
+  );
+  if (!m?.[1]) return undefined;
+  const cleaned = decodeHtmlEntities(m[1].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, '');
+  const val = parseFinancialNumber(cleaned);
+  return val !== null && val > 0 ? val : undefined;
 }
 
 function parseNavStarJson(jsonData: unknown): {
@@ -908,6 +922,218 @@ async function fetchFromFallbackWebsites(
   return null;
 }
 
+interface GsHoldingRecord {
+  coupon?: string | null;
+  cusip?: string | null;
+  date?: string | null;
+  holding?: string | null;
+  isin?: string | null;
+  marketValue?: string | number | null;
+  maturityDate?: string | null;
+  numberOfShares?: string | number | null;
+  portfolio?: string | number | null;
+  securityIdentifier?: string | null;
+  sedol?: string | null;
+  ticker?: string | null;
+}
+
+const GS_ALL_HOLDINGS_QUERY = `
+  query FundsDetail($fundDetailRequest: FundDetailRequest) {
+    fundsDetail(fundDetailRequest: $fundDetailRequest) {
+      pvNumber
+      ticker
+      fundName
+      cusip
+      isin
+      allHoldings {
+        asAtDate
+        holdings {
+          coupon
+          cusip
+          date
+          holding
+          isin
+          marketValue
+          maturityDate
+          numberOfShares
+          portfolio
+          securityIdentifier
+          sedol
+          ticker
+        }
+      }
+    }
+  }
+`;
+
+function parseGoldmanSachsFundParams(
+  rawUrl: string
+): { pvNumber: string; shareClassId: string; country: string; language: string; audience: string } | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (!/(^|\.)am\.gs\.com$/i.test(parsed.hostname)) {
+      return null;
+    }
+    const detailMatch = parsed.pathname.match(
+      /^\/([a-z]{2})-([a-z]{2})\/([^/]+)\/funds\/detail\/(PV\d+)\/([A-Z0-9]+)(?:\/|$)/i
+    );
+    if (!detailMatch) {
+      return null;
+    }
+    return {
+      language: detailMatch[1].toLowerCase(),
+      country: detailMatch[2].toLowerCase(),
+      audience: detailMatch[3].toLowerCase(),
+      pvNumber: detailMatch[4].toUpperCase(),
+      shareClassId: detailMatch[5].toUpperCase(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+const DEFAULT_GPIX_GS_URL =
+  'https://am.gs.com/en-us/individual/funds/detail/PV105258/38149W622/goldman-sachs-s-p-500-premium-income-etf#allocation';
+
+async function fetchGoldmanSachsRawAllHoldings(url: string): Promise<{
+  fundName?: string;
+  asAtDate: string;
+  holdings: GsHoldingRecord[];
+} | null> {
+  const gsParams = parseGoldmanSachsFundParams(url);
+  if (!gsParams) {
+    return null;
+  }
+
+  const endpoint = 'https://am.gs.com/services/funds';
+  const apiRes = await safeFetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({
+      query: GS_ALL_HOLDINGS_QUERY,
+      variables: {
+        fundDetailRequest: {
+          pvNumber: gsParams.pvNumber,
+          shareClassId: gsParams.shareClassId,
+          country: gsParams.country,
+          language: gsParams.language,
+          audience: gsParams.audience,
+        },
+      },
+    }),
+  });
+
+  if (apiRes.status < 200 || apiRes.status >= 300) {
+    return null;
+  }
+
+  const json = JSON.parse(apiRes.text) as {
+    data?: {
+      fundsDetail?: {
+        fundName?: string | null;
+        allHoldings?: {
+          asAtDate?: string | null;
+          holdings?: GsHoldingRecord[] | null;
+        } | null;
+      } | null;
+    };
+  };
+
+  const detail = json?.data?.fundsDetail;
+  const rawHoldings = detail?.allHoldings?.holdings;
+  if (!Array.isArray(rawHoldings) || rawHoldings.length === 0) {
+    return null;
+  }
+
+  const rawDate =
+    detail?.allHoldings?.asAtDate ||
+    rawHoldings.find((r) => typeof r.date === 'string' && r.date.trim())?.date ||
+    '';
+
+  return {
+    fundName: detail?.fundName?.trim() || undefined,
+    asAtDate: normalizeDateToIso(rawDate || undefined),
+    holdings: rawHoldings,
+  };
+}
+
+async function fetchFromGoldmanSachsAllHoldings(
+  cleanSymbol: string,
+  url: string
+): Promise<FetchEtfResponse | null> {
+  const raw = await fetchGoldmanSachsRawAllHoldings(url);
+  if (!raw || raw.holdings.length === 0) {
+    return null;
+  }
+  const rawHoldings = raw.holdings;
+  const detail = { fundName: raw.fundName, allHoldings: { asAtDate: raw.asAtDate } };
+
+  const extracted: Array<Omit<Holding, 'key'>> = [];
+  let sumMarketValue = 0;
+  let hasMarketValue = false;
+
+  for (const row of rawHoldings) {
+    const rawTicker = typeof row.ticker === 'string' ? row.ticker.trim() : '';
+    const rawName = typeof row.holding === 'string' ? row.holding.trim() : '';
+    const rawCusip = typeof row.cusip === 'string' ? row.cusip.trim() : '';
+    const rawIsin = typeof row.isin === 'string' ? row.isin.trim() : '';
+    const rawSedol = typeof row.sedol === 'string' ? row.sedol.trim() : '';
+    const rawSecId = typeof row.securityIdentifier === 'string' ? row.securityIdentifier.trim() : '';
+
+    if (!rawTicker && !rawName && !rawCusip && !rawIsin) {
+      continue;
+    }
+
+    const shares = parseFinancialNumber(row.numberOfShares ?? null);
+    const marketValue = parseFinancialNumber(row.marketValue ?? null);
+    const weight = parseFinancialNumber(row.portfolio ?? null);
+
+    let price: number | null = null;
+    if (shares !== null && shares !== 0 && marketValue !== null) {
+      const derived = marketValue / shares;
+      if (Number.isFinite(derived) && derived > 0) {
+        price = Number(derived.toFixed(4));
+      }
+    }
+
+    if (marketValue !== null && Number.isFinite(marketValue)) {
+      sumMarketValue += marketValue;
+      hasMarketValue = true;
+    }
+
+    const cusip = rawCusip || rawIsin || rawSecId || rawSedol || '';
+    const ticker = rawTicker || cusip || rawName.slice(0, 16).toUpperCase();
+
+    extracted.push({
+      ticker,
+      name: rawName || ticker,
+      cusip,
+      shares,
+      price,
+      marketValue,
+      weight,
+    });
+  }
+
+  if (extracted.length === 0) {
+    return null;
+  }
+
+  return {
+    symbol: cleanSymbol,
+    fundName: detail?.fundName?.trim() || undefined,
+    asOfDate: detail.allHoldings.asAtDate,
+    sourceUrl: url,
+    resolvedDataUrl: 'https://am.gs.com/services/funds',
+    parserUsed: 'Goldman Sachs All Holdings API',
+    netAssets: hasMarketValue ? Number(sumMarketValue.toFixed(2)) : undefined,
+    holdings: assignStableHoldingKeys(extracted),
+  };
+}
+
 async function fetchOfficialIssuerHoldings(
   cleanSymbol: string,
   url: string,
@@ -948,6 +1174,21 @@ async function fetchOfficialIssuerHoldings(
 
   if (!url) {
     throw new Error('No official issuer URL configured.');
+  }
+
+  // Layer 1B: Goldman Sachs Asset Management "All Holdings" GraphQL API (am.gs.com)
+  if (parseGoldmanSachsFundParams(url)) {
+    try {
+      const gsResult = await fetchFromGoldmanSachsAllHoldings(cleanSymbol, url);
+      if (gsResult && gsResult.holdings.length > 0) {
+        return gsResult;
+      }
+    } catch (err) {
+      if (err instanceof UrlSecurityError) {
+        throw err;
+      }
+      // fall through to generic page discovery
+    }
   }
 
   // Fetch primary ETF URL
@@ -1089,6 +1330,7 @@ async function fetchOfficialIssuerHoldings(
   // Layer 2D: Embedded HTML table / div-table extraction
   const htmlTableParsed = parseHtmlTablesForHoldings(html);
   if (htmlTableParsed.holdings.length > 0) {
+    const netAssets = extractNetAssetsFromHtml(html);
     return {
       symbol: cleanSymbol,
       fundName: pageTitle,
@@ -1096,6 +1338,7 @@ async function fetchOfficialIssuerHoldings(
       sourceUrl: url,
       resolvedDataUrl: pageRes.finalUrl,
       parserUsed: 'HTML Holdings Table',
+      netAssets,
       holdings: htmlTableParsed.holdings,
     };
   }
@@ -1119,6 +1362,8 @@ async function fetchOfficialIssuerHoldings(
   throw new Error('No holdings table, CSV, or API detected on official issuer page');
 }
 
+const GOLDMAN_ONLY_SYMBOLS = new Set(['GPIX']);
+
 async function fetchEtfHoldings(
   symbol: string,
   url: string,
@@ -1126,13 +1371,15 @@ async function fetchEtfHoldings(
   fundNameHint?: string
 ): Promise<FetchEtfResponse> {
   const cleanSymbol = symbol.trim().toUpperCase();
-  const trimmedUrl = url.trim();
+  const isGoldmanOnly = GOLDMAN_ONLY_SYMBOLS.has(cleanSymbol);
+  const trimmedUrl = url.trim() || (cleanSymbol === 'GPIX' ? DEFAULT_GPIX_GS_URL : '');
   const trimmedCsvUrl = csvUrl?.trim() || '';
 
   let officialError: string | undefined;
 
   // Attempt official issuer site first when a URL or direct CSV URL is provided.
-  // SSRF / UrlSecurityError throws immediately; unreachable or empty issuer pages cascade to fallback sites.
+  // SSRF / UrlSecurityError throws immediately; unreachable or empty issuer pages cascade to fallback sites
+  // unless the symbol is pinned to its official Goldman Sachs All Holdings source.
   if (trimmedUrl || trimmedCsvUrl) {
     try {
       if (trimmedUrl) {
@@ -1148,6 +1395,12 @@ async function fetchEtfHoldings(
       }
       officialError = err instanceof Error ? err.message : 'Official issuer site had no holdings data';
     }
+  }
+
+  if (isGoldmanOnly) {
+    throw new Error(
+      `Failed to fetch official Goldman Sachs All Holdings for ${cleanSymbol}${officialError ? ` (${officialError})` : ''}. Third-party fallbacks (such as StockAnalysis) are disabled for ${cleanSymbol}.`
+    );
   }
 
   // Automatic fallback to public third-party financial sites & SEC EDGAR
@@ -1476,25 +1729,29 @@ async function startServer() {
         return;
       }
 
-      const [secResult, stockAnalysisSnap] = await Promise.all([
+      const isGoldmanOnly = GOLDMAN_ONLY_SYMBOLS.has(symbol);
+      const [secResult, recentSnap] = await Promise.all([
         fetchSecHistoricalHoldings(symbol, fundName, limit),
-        fetchFromStockAnalysis(symbol, 'history').catch(() => null),
+        isGoldmanOnly
+          ? fetchFromGoldmanSachsAllHoldings(symbol, DEFAULT_GPIX_GS_URL).catch(() => null)
+          : fetchFromStockAnalysis(symbol, 'history').catch(() => null),
       ]);
 
       const combined: FetchEtfResponse[] = [];
       const seenDates = new Set<string>();
 
-      // Include StockAnalysis recent-day snapshot whenever it represents a different/earlier date
+      // Include recent official (Goldman Sachs for GPIX) or StockAnalysis snapshot (other ETFs)
+      // whenever it represents a different date than currentAsOfDate.
       if (
-        stockAnalysisSnap &&
-        stockAnalysisSnap.holdings.length > 0 &&
-        (!currentAsOfDate || stockAnalysisSnap.asOfDate !== currentAsOfDate)
+        recentSnap &&
+        recentSnap.holdings.length > 0 &&
+        (!currentAsOfDate || recentSnap.asOfDate !== currentAsOfDate)
       ) {
         combined.push({
-          ...stockAnalysisSnap,
-          sourceType: 'third_party',
+          ...recentSnap,
+          sourceType: isGoldmanOnly ? 'live' : 'third_party',
         });
-        seenDates.add(stockAnalysisSnap.asOfDate);
+        seenDates.add(recentSnap.asOfDate);
       }
 
       for (const secSnap of secResult.snapshots) {
@@ -1512,12 +1769,101 @@ async function startServer() {
       res.json({
         symbol,
         snapshots: combined,
-        totalAvailableFilings: secResult.totalAvailableFilings + (stockAnalysisSnap ? 1 : 0),
+        totalAvailableFilings: secResult.totalAvailableFilings + (recentSnap ? 1 : 0),
         note: combined.length === 0 ? secResult.note : undefined,
       } satisfies FetchHistoryResponse);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to fetch historical holdings.';
       res.status(422).json({ error: message });
+    }
+  });
+
+  app.get('/api/etf/export-xlsx', async (req, res) => {
+    try {
+      const symbol =
+        typeof req.query.symbol === 'string' ? req.query.symbol.trim().toUpperCase() : '';
+      const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+      const rawCsvUrl = typeof req.query.csvUrl === 'string' ? req.query.csvUrl.trim() : undefined;
+
+      if (!symbol || !/^[A-Z0-9._-]{1,16}$/.test(symbol)) {
+        res.status(400).json({ error: 'Provide a valid ETF symbol query parameter.' });
+        return;
+      }
+
+      const targetUrl = rawUrl || (symbol === 'GPIX' ? DEFAULT_GPIX_GS_URL : '');
+      let sheetTitle = symbol;
+      let asOfDate = normalizeDateToIso();
+      let sheetRows: AllHoldingsRowInput[] = [];
+
+      if (targetUrl && parseGoldmanSachsFundParams(targetUrl)) {
+        await assertSafePublicUrl(targetUrl);
+        const gsRaw = await fetchGoldmanSachsRawAllHoldings(targetUrl);
+        if (gsRaw && gsRaw.holdings.length > 0) {
+          sheetTitle = gsRaw.fundName || symbol;
+          asOfDate = gsRaw.asAtDate;
+          sheetRows = gsRaw.holdings
+            .filter((r) => r.ticker || r.holding || r.cusip || r.isin)
+            .map((r) => {
+              const shares = parseFinancialNumber(r.numberOfShares ?? null);
+              const marketValue = parseFinancialNumber(r.marketValue ?? null);
+              const weight = parseFinancialNumber(r.portfolio ?? null);
+              let price: number | null = null;
+              if (shares !== null && shares !== 0 && marketValue !== null) {
+                const derived = marketValue / shares;
+                if (Number.isFinite(derived) && derived > 0) {
+                  price = Number(derived.toFixed(4));
+                }
+              }
+              return {
+                date: r.date?.trim() || asOfDate,
+                ticker: (r.ticker || '').trim(),
+                cusip: (r.cusip || '').trim() || undefined,
+                isin: (r.isin || '').trim() || undefined,
+                sedol: (r.sedol || '').trim() || undefined,
+                name: (r.holding || '').trim(),
+                marketValue,
+                shares,
+                price,
+                weight,
+              };
+            });
+        }
+      }
+
+      if (sheetRows.length === 0) {
+        const fetched = await fetchEtfHoldings(symbol, targetUrl, rawCsvUrl);
+        sheetTitle = fetched.fundName || symbol;
+        asOfDate = fetched.asOfDate;
+        sheetRows = fetched.holdings.map((h) => ({
+          date: asOfDate,
+          ticker: h.ticker,
+          cusip: h.cusip || undefined,
+          name: h.name,
+          marketValue: h.marketValue,
+          shares: h.shares,
+          price: h.price,
+          weight: h.weight,
+        }));
+      }
+
+      const sheet = buildAllHoldingsSheet(sheetRows, asOfDate, `${sheetTitle} (${symbol}) — ${asOfDate}`);
+      const buffer = await writeXlsxFile(sheet.data, {
+        sheet: 'All Holdings',
+        columns: sheet.columns,
+        stickyRowsCount: 2,
+      }).toBuffer();
+
+      const safeFileName = `${symbol}_All_Holdings_${asOfDate}.xlsx`.replace(/[^A-Za-z0-9._-]/g, '_');
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
+      res.send(buffer);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to generate .xlsx export.';
+      const status = err instanceof UrlSecurityError ? 400 : 422;
+      res.status(status).json({ error: message });
     }
   });
 

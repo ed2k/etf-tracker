@@ -27,6 +27,7 @@ import {
   SnapshotManagerModal,
 } from './components/Modals.tsx';
 import { exportDiffToCsv } from './lib/csv.ts';
+import { downloadAllHoldingsXlsx } from './lib/xlsx.ts';
 import {
   formatCurrency,
   formatSignedCurrency,
@@ -837,6 +838,24 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
+  const handleExportXlsx = async () => {
+    if (!activeEtf || !currentSnapshot || currentSnapshot.holdings.length === 0) return;
+    try {
+      const fileName = await downloadAllHoldingsXlsx({
+        symbol: activeEtf.symbol,
+        fundName: activeEtf.name,
+        asOfDate: currentSnapshot.asOfDate,
+        baselineDate: baselineSnapshot?.asOfDate ?? null,
+        holdings: currentSnapshot.holdings,
+        diffRows: baselineSnapshot ? visibleRows : undefined,
+      });
+      showNotice(`Downloaded ${fileName}.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to export .xlsx file.';
+      setErrorBySymbol((prev) => ({ ...prev, [activeEtf.symbol]: msg }));
+    }
+  };
+
   const handleExportBackup = async () => {
     const json = await exportFullCacheJson();
     const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
@@ -968,6 +987,15 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleExportXlsx}
+              disabled={!currentSnapshot || currentSnapshot.holdings.length === 0}
+              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[#0F172A] bg-white border border-[#E2E8F0] rounded-md hover:bg-[#F8FAFC] disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              Export .xlsx
+            </button>
             <button
               type="button"
               onClick={handleExportDiffCsv}

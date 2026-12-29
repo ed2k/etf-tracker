@@ -100,14 +100,57 @@ function holdingsFingerprint(holdings: Holding[]): string {
     .join(';');
 }
 
+function shouldSeedFlag(key: string): boolean {
+  try {
+    return window.localStorage.getItem(key) !== '1';
+  } catch {
+    return false;
+  }
+}
+
+function markSeedFlag(key: string): void {
+  try {
+    window.localStorage.setItem(key, '1');
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+const DEFAULT_MIGRATIONS: Array<{
+  symbol: string;
+  flagKey: string;
+  expectedHost: string;
+}> = [
+  { symbol: 'GPIX', flagKey: 'holdingsledger_seeded_gpix_v1', expectedHost: 'am.gs.com' },
+  { symbol: 'OVQ', flagKey: 'holdingsledger_seeded_ovq_v1', expectedHost: 'lsfunds.com' },
+];
+
 export async function loadEtfs(): Promise<EtfConfig[]> {
   const db = await openDatabase();
   if (!db) {
     const existing = readLocalEtfs();
     if (existing.length === 0) {
       writeLocalEtfs(DEFAULT_ETFS);
+      for (const m of DEFAULT_MIGRATIONS) markSeedFlag(m.flagKey);
       return [...DEFAULT_ETFS];
     }
+    let dirty = false;
+    for (const m of DEFAULT_MIGRATIONS) {
+      if (!shouldSeedFlag(m.flagKey)) continue;
+      const def = DEFAULT_ETFS.find((e) => e.symbol === m.symbol);
+      if (def) {
+        const idx = existing.findIndex((e) => e.symbol.toUpperCase() === m.symbol);
+        if (idx === -1) {
+          existing.push(def);
+          dirty = true;
+        } else if (!existing[idx].url.includes(m.expectedHost)) {
+          existing[idx] = { ...existing[idx], url: def.url };
+          dirty = true;
+        }
+      }
+      markSeedFlag(m.flagKey);
+    }
+    if (dirty) writeLocalEtfs(existing);
     return existing.sort((a, b) => a.addedAt.localeCompare(b.addedAt));
   }
 
@@ -123,7 +166,38 @@ export async function loadEtfs(): Promise<EtfConfig[]> {
       writeTx.oncomplete = () => resolve();
       writeTx.onerror = () => reject(writeTx.error);
     });
+    for (const m of DEFAULT_MIGRATIONS) markSeedFlag(m.flagKey);
     return [...DEFAULT_ETFS];
+  }
+
+  const toPut: EtfConfig[] = [];
+  for (const m of DEFAULT_MIGRATIONS) {
+    if (!shouldSeedFlag(m.flagKey)) continue;
+    const def = DEFAULT_ETFS.find((e) => e.symbol === m.symbol);
+    if (def) {
+      const match = existing.find((e) => e.symbol.toUpperCase() === m.symbol);
+      if (!match) {
+        toPut.push(def);
+        existing.push(def);
+      } else if (!match.url.includes(m.expectedHost)) {
+        const updated = { ...match, url: def.url };
+        toPut.push(updated);
+        existing[existing.indexOf(match)] = updated;
+      }
+    }
+    markSeedFlag(m.flagKey);
+  }
+
+  if (toPut.length > 0) {
+    const writeTx = db.transaction(STORE_ETFS, 'readwrite');
+    const store = writeTx.objectStore(STORE_ETFS);
+    for (const item of toPut) {
+      store.put(item);
+    }
+    await new Promise<void>((resolve, reject) => {
+      writeTx.oncomplete = () => resolve();
+      writeTx.onerror = () => reject(writeTx.error);
+    });
   }
 
   return existing.sort((a, b) => a.addedAt.localeCompare(b.addedAt));
@@ -176,12 +250,23 @@ export async function deleteEtf(symbol: string): Promise<void> {
   });
 }
 
+function isDisallowedGpixSnapshot(s: HoldingSnapshot): boolean {
+  if (s.symbol.trim().toUpperCase() !== 'GPIX') return false;
+  if (s.sourceType === 'third_party') return true;
+  const hay = `${s.sourceUrl || ''} ${s.resolvedDataUrl || ''} ${s.parserUsed || ''}`;
+  return /stockanalysis|schwab/i.test(hay);
+}
+
 export async function loadSnapshots(symbol?: string): Promise<HoldingSnapshot[]> {
   const clean = symbol?.trim().toUpperCase();
   const db = await openDatabase();
   if (!db) {
     const all = readLocalSnapshots();
-    return sortSnapshotsNewestFirst(clean ? all.filter((s) => s.symbol === clean) : all);
+    const cleaned = all.filter((s) => !isDisallowedGpixSnapshot(s));
+    if (cleaned.length !== all.length) {
+      writeLocalSnapshots(cleaned);
+    }
+    return sortSnapshotsNewestFirst(clean ? cleaned.filter((s) => s.symbol === clean) : cleaned);
   }
 
   const tx = db.transaction(STORE_SNAPSHOTS, 'readonly');
@@ -189,12 +274,29 @@ export async function loadSnapshots(symbol?: string): Promise<HoldingSnapshot[]>
   const rows = clean
     ? await txRequest<HoldingSnapshot[]>(store.index('symbol').getAll(clean))
     : await txRequest<HoldingSnapshot[]>(store.getAll());
-  return sortSnapshotsNewestFirst(rows);
+
+  const disallowed = rows.filter(isDisallowedGpixSnapshot);
+  if (disallowed.length > 0) {
+    const delTx = db.transaction(STORE_SNAPSHOTS, 'readwrite');
+    const delStore = delTx.objectStore(STORE_SNAPSHOTS);
+    for (const s of disallowed) {
+      delStore.delete(s.id);
+    }
+    await new Promise<void>((resolve, reject) => {
+      delTx.oncomplete = () => resolve();
+      delTx.onerror = () => reject(delTx.error);
+    });
+  }
+
+  return sortSnapshotsNewestFirst(rows.filter((s) => !isDisallowedGpixSnapshot(s)));
 }
 
 export async function saveSnapshot(
   snapshot: HoldingSnapshot
 ): Promise<{ snapshot: HoldingSnapshot; deduplicated: boolean }> {
+  if (isDisallowedGpixSnapshot(snapshot)) {
+    return { snapshot, deduplicated: true };
+  }
   const existingForSymbol = await loadSnapshots(snapshot.symbol);
   const incomingFp = holdingsFingerprint(snapshot.holdings);
 

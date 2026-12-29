@@ -29,6 +29,20 @@ export const DEFAULT_ETFS: EtfConfig[] = [
     isDefault: true,
     addedAt: '2026-01-01T00:00:00.000Z',
   },
+  {
+    symbol: 'GPIX',
+    name: 'Goldman Sachs S&P 500 Premium Income ETF',
+    url: 'https://am.gs.com/en-us/individual/funds/detail/PV105258/38149W622/goldman-sachs-s-p-500-premium-income-etf#allocation',
+    isDefault: true,
+    addedAt: '2026-01-02T00:00:00.000Z',
+  },
+  {
+    symbol: 'OVQ',
+    name: 'Liquid Strategies | OVQ ETF',
+    url: 'https://lsfunds.com/etfs/ovq',
+    isDefault: true,
+    addedAt: '2026-01-03T00:00:00.000Z',
+  },
 ];
 
 export function isSafeHttpUrl(url?: string): boolean {
