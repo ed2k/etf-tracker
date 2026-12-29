@@ -1011,6 +1011,9 @@ async function fetchGoldmanSachsRawAllHoldings(url: string): Promise<{
     headers: {
       'Content-Type': 'application/json',
       Accept: 'application/json',
+      Origin: 'https://am.gs.com',
+      Referer: url,
+      'Accept-Language': 'en-US,en;q=0.9',
     },
     body: JSON.stringify({
       query: GS_ALL_HOLDINGS_QUERY,
@@ -1372,7 +1375,14 @@ async function fetchEtfHoldings(
 ): Promise<FetchEtfResponse> {
   const cleanSymbol = symbol.trim().toUpperCase();
   const isGoldmanOnly = GOLDMAN_ONLY_SYMBOLS.has(cleanSymbol);
-  const trimmedUrl = url.trim() || (cleanSymbol === 'GPIX' ? DEFAULT_GPIX_GS_URL : '');
+  const configuredUrl = url.trim();
+  // Goldman-only funds can only be parsed from the official am.gs.com GraphQL API.
+  // If a stale/non-GS URL is stored in the browser cache, recover by using the
+  // canonical Goldman Sachs fund page instead of failing the fetch.
+  const trimmedUrl =
+    isGoldmanOnly && (!configuredUrl || !parseGoldmanSachsFundParams(configuredUrl))
+      ? DEFAULT_GPIX_GS_URL
+      : configuredUrl;
   const trimmedCsvUrl = csvUrl?.trim() || '';
 
   let officialError: string | undefined;
@@ -1790,7 +1800,12 @@ async function startServer() {
         return;
       }
 
-      const targetUrl = rawUrl || (symbol === 'GPIX' ? DEFAULT_GPIX_GS_URL : '');
+      const targetUrl =
+        rawUrl && parseGoldmanSachsFundParams(rawUrl)
+          ? rawUrl
+          : symbol === 'GPIX'
+            ? DEFAULT_GPIX_GS_URL
+            : rawUrl;
       let sheetTitle = symbol;
       let asOfDate = normalizeDateToIso();
       let sheetRows: AllHoldingsRowInput[] = [];

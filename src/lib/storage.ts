@@ -136,17 +136,17 @@ export async function loadEtfs(): Promise<EtfConfig[]> {
     }
     let dirty = false;
     for (const m of DEFAULT_MIGRATIONS) {
-      if (!shouldSeedFlag(m.flagKey)) continue;
       const def = DEFAULT_ETFS.find((e) => e.symbol === m.symbol);
-      if (def) {
-        const idx = existing.findIndex((e) => e.symbol.toUpperCase() === m.symbol);
-        if (idx === -1) {
-          existing.push(def);
-          dirty = true;
-        } else if (!existing[idx].url.includes(m.expectedHost)) {
-          existing[idx] = { ...existing[idx], url: def.url };
-          dirty = true;
-        }
+      if (!def) continue;
+      const idx = existing.findIndex((e) => e.symbol.toUpperCase() === m.symbol);
+      const needsHostFix = idx !== -1 && !existing[idx].url.includes(m.expectedHost);
+      if (!shouldSeedFlag(m.flagKey) && !needsHostFix) continue;
+      if (idx === -1) {
+        existing.push(def);
+        dirty = true;
+      } else if (needsHostFix) {
+        existing[idx] = { ...existing[idx], url: def.url };
+        dirty = true;
       }
       markSeedFlag(m.flagKey);
     }
@@ -172,18 +172,18 @@ export async function loadEtfs(): Promise<EtfConfig[]> {
 
   const toPut: EtfConfig[] = [];
   for (const m of DEFAULT_MIGRATIONS) {
-    if (!shouldSeedFlag(m.flagKey)) continue;
     const def = DEFAULT_ETFS.find((e) => e.symbol === m.symbol);
-    if (def) {
-      const match = existing.find((e) => e.symbol.toUpperCase() === m.symbol);
-      if (!match) {
-        toPut.push(def);
-        existing.push(def);
-      } else if (!match.url.includes(m.expectedHost)) {
-        const updated = { ...match, url: def.url };
-        toPut.push(updated);
-        existing[existing.indexOf(match)] = updated;
-      }
+    if (!def) continue;
+    const match = existing.find((e) => e.symbol.toUpperCase() === m.symbol);
+    const needsHostFix = Boolean(match && !match.url.includes(m.expectedHost));
+    if (!shouldSeedFlag(m.flagKey) && !needsHostFix) continue;
+    if (!match) {
+      toPut.push(def);
+      existing.push(def);
+    } else if (needsHostFix) {
+      const updated = { ...match, url: def.url };
+      toPut.push(updated);
+      existing[existing.indexOf(match)] = updated;
     }
     markSeedFlag(m.flagKey);
   }
